@@ -1,0 +1,14 @@
+dist/
+src/bin/
+src/obj/
+*.ini
+*.ini.tmp
+*.write-test
+selftest.txt
+.vs/
+*.user
+*.reserve
+*.log
+*.tmp
+.vscode/
+.idea/
