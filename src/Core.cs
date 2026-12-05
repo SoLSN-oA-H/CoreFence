@@ -79,10 +79,15 @@ namespace CoreFence
         public bool Enabled = true;
         public bool SetAffinity = true;
         public int Method;   // 0 = アフィニティ（拒否されたら CPU Sets）、1 = CPU Sets だけ
-        public long Mask;
+        public long Mask;          // このアプリを動かすスレッド
         public bool Reserve;
+        public long ReserveMask;   // 予約するスレッド（動かすスレッドとは別に選べる）
         public int Priority;   // Prio の番号
-        public override string ToString() => (Name.Length == 0 ? L.T("(名前なし)") : Name) + (Reserve ? "  [" + L.T("予約") + "]" : "");
+        public int Instance;   // 0 = すべての起動、n = 起動中のうち古い順で n 個目だけ（複数起動用）
+        public const int MaxInstance = 4;
+        public static string InstanceLabel(int n) => n <= 0 ? L.T("すべての起動") : L.F("{0}個目の起動", n);
+        public string Title => (Name.Length == 0 ? L.T("(名前なし)") : Name) + (Instance > 0 ? " (" + InstanceLabel(Instance) + ")" : "");
+        public override string ToString() => Title + (Reserve ? "  [" + L.T("予約") + "]" : "");
     }
 
     public static class Prio
@@ -96,7 +101,7 @@ namespace CoreFence
     public class Settings
     {
         public List<Rule> Rules = new List<Rule>();
-        public string ExcludeText = "start_protected_game, EasyAntiCheat, EasyAntiCheat_EOS, BEService, vgc, VirtualDesktop.Streamer, VirtualDesktop.Service, vrserver, vrcompositor, vrmonitor, vrdashboard, vrstartup, OVRServer_x64, audiodg, dwm, csrss, smss, wininit, winlogon, services, lsass, System, Idle, Registry, Memory Compression, Secure System";
+        public string ExcludeText = "start_protected_game, EasyAntiCheat, EasyAntiCheat_EOS, BEService, vgc, explorer, steam, VirtualDesktop.Streamer, VirtualDesktop.Service, vrserver, vrcompositor, vrmonitor, vrdashboard, vrstartup, OVRServer_x64, audiodg, dwm, csrss, smss, wininit, winlogon, services, lsass, System, Idle, Registry, Memory Compression, Secure System";
         public int IntervalSec = 2;
         public string Lang;   // null = 初回（Windows の表示言語から選ぶ）
         public string Theme = "";
@@ -134,11 +139,13 @@ namespace CoreFence
                 return s;
             }
             Rule cur = null;
+            int ver = 1;
+            bool sawExclude = false;
             foreach (var raw in lines)
             {
                 var line = raw.Trim();
                 if (line.Length == 0 || line.StartsWith("#")) continue;
-                if (line.Equals("[Rule]", StringComparison.OrdinalIgnoreCase)) { cur = new Rule(); s.Rules.Add(cur); continue; }
+                if (line.Equals("[Rule]", StringComparison.OrdinalIgnoreCase)) { cur = new Rule { ReserveMask = -1 }; s.Rules.Add(cur); continue; }
                 if (line.StartsWith("[")) { cur = null; continue; }
                 int eq = line.IndexOf('=');
                 if (eq < 0) continue;
@@ -148,7 +155,8 @@ namespace CoreFence
                 {
                     if (cur == null)
                     {
-                        if (k == "exclude") s.ExcludeText = v;
+                        if (k == "exclude") { s.ExcludeText = v; sawExclude = true; }
+                        else if (k == "version") ver = int.Parse(v);
                         else if (k == "intervalsec") s.IntervalSec = Math.Max(1, Math.Min(60, int.Parse(v)));
                         else if (k == "lang") s.Lang = v;
                         else if (k == "theme") s.Theme = v;
@@ -161,10 +169,22 @@ namespace CoreFence
                         else if (k == "method") cur.Method = v == "1" ? 1 : 0;
                         else if (k == "mask") cur.Mask = Convert.ToInt64(v, 16) & Cpu.Sys;
                         else if (k == "reserve") cur.Reserve = bool.Parse(v);
+                        else if (k == "reservemask") cur.ReserveMask = Convert.ToInt64(v, 16) & Cpu.Sys;
+                        else if (k == "instance") cur.Instance = Math.Max(0, Math.Min(Rule.MaxInstance, int.Parse(v)));
                         else if (k == "priority") cur.Priority = Math.Max(0, Math.Min(Prio.Labels.Length - 1, int.Parse(v)));
                     }
                 }
                 catch { }
+            }
+            // 1.0.0 の設定ファイルには ReserveMask が無い（動かすスレッドと同じスレッドを予約していた）
+            foreach (var r in s.Rules) if (r.ReserveMask < 0) r.ReserveMask = r.Mask;
+            // 古い設定（Version 2 より前）には、ゲームの起動元（エクスプローラー・Steam）を 1 回だけ足す
+            // （予約で外すと、そこから起動したゲームが制限を受け継ぐため）
+            if (ver < 2 && sawExclude)
+            {
+                s.ParseExclude();
+                foreach (var n in new[] { "explorer", "steam" })
+                    if (!s.Exclude.Contains(n)) { string t = s.ExcludeText.Trim().TrimEnd(','); s.ExcludeText = t.Length == 0 ? n : t + ", " + n; }
             }
             s.ParseExclude();
             return s;
@@ -176,6 +196,7 @@ namespace CoreFence
             var sb = new StringBuilder();
             sb.AppendLine("# CoreFence settings (saved automatically by the app)");
             sb.AppendLine("[General]");
+            sb.AppendLine("Version=2");
             sb.AppendLine("Lang=" + (Lang ?? ""));
             sb.AppendLine("Theme=" + Theme);
             sb.AppendLine("IntervalSec=" + IntervalSec);
@@ -190,7 +211,9 @@ namespace CoreFence
                 sb.AppendLine("Method=" + r.Method);
                 sb.AppendLine("Mask=" + r.Mask.ToString("X"));
                 sb.AppendLine("Reserve=" + r.Reserve);
+                sb.AppendLine("ReserveMask=" + r.ReserveMask.ToString("X"));
                 sb.AppendLine("Priority=" + r.Priority);
+                sb.AppendLine("Instance=" + r.Instance);
             }
             // 書きかけで止まっても壊れないよう、別のファイルに書いてから置き換える
             string tmp = path + ".tmp";
@@ -226,18 +249,59 @@ namespace CoreFence
 
         static string NameOf(Process p) { try { return p.ProcessName; } catch { return ""; } }
 
+        // 起動した時刻（複数起動の順番を決めるため）。弱い権限で読み、読めなければ初めて見た時刻
+        readonly Dictionary<int, long> firstSeen = new Dictionary<int, long>();
+        long StartOf(Process p)
+        {
+            IntPtr h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, p.Id);
+            if (h != IntPtr.Zero)
+            {
+                try { if (GetProcessTimes(h, out long c, out _, out _, out _)) return c; }
+                finally { CloseHandle(h); }
+            }
+            if (!firstSeen.TryGetValue(p.Id, out long t)) firstSeen[p.Id] = t = DateTime.UtcNow.ToFileTimeUtc();
+            return t;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
         public void Tick()
         {
             Process[] procs = Process.GetProcesses();
             try
             {
-                var rules = new Dictionary<string, Rule>(StringComparer.OrdinalIgnoreCase);
-                foreach (var r in S.Rules) if (r.Enabled && r.Name.Length > 0 && !rules.ContainsKey(r.Name)) rules[r.Name] = r;
+                // 同じ名前に複数のルールを置ける（「1 個目の起動」「2 個目の起動」など）。同じ対象が重なったら一覧の上にあるものが優先
+                var rules = new Dictionary<string, List<Rule>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in S.Rules)
+                    if (r.Enabled && r.Name.Length > 0)
+                    {
+                        if (!rules.TryGetValue(r.Name, out var list)) rules[r.Name] = list = new List<Rule>();
+                        list.Add(r);
+                    }
+                // ルールのあるアプリは、起動中のうち古い順に番号を付ける（1 個目、2 個目…）
+                var order = new Dictionary<int, int>();
+                foreach (var g in procs.Where(x => OnlyPids == null || OnlyPids.Contains(x.Id))
+                                       .Select(x => new { P = x, N = NameOf(x) })
+                                       .Where(x => rules.ContainsKey(x.N))
+                                       .GroupBy(x => x.N, StringComparer.OrdinalIgnoreCase))
+                {
+                    int n = 0;
+                    foreach (var x in g.OrderBy(x => StartOf(x.P)).ThenBy(x => x.P.Id)) order[x.P.Id] = ++n;
+                }
+                var ruleApps = new HashSet<int>();
 
                 var alive = new HashSet<int>();
                 var running = new Dictionary<Rule, int>();
                 var warn = new List<string>();
                 long reserved = 0;
+                // 予約で外されたプロセスから起動されると、子も同じ制限（全スレッド − 予約）を受け継ぐ。その形かどうかを見分ける
+                var resMasks = new HashSet<long> { Reserved & Cpu.Sys };
+                long resUnion = 0;
+                foreach (var r in rules.Values.SelectMany(x => x)) if (r.Reserve) { resMasks.Add(r.ReserveMask & Cpu.Sys); resUnion |= r.ReserveMask & Cpu.Sys; }
+                resMasks.Add(resUnion);
+                resMasks.Remove(0); resMasks.Remove(Cpu.Sys);
+                bool Inherited(long a) => resMasks.Any(m => a == (Cpu.Sys & ~m));
 
                 // 1) ルールのアプリ：アフィニティと優先度を付ける
                 foreach (var p in procs)
@@ -246,19 +310,32 @@ namespace CoreFence
                     alive.Add(pid);
                     if (OnlyPids != null && !OnlyPids.Contains(pid)) continue;
                     string name = NameOf(p);
-                    if (!rules.TryGetValue(name, out var r)) continue;
+                    if (!rules.TryGetValue(name, out var list)) continue;
+                    order.TryGetValue(pid, out int nth);
+                    // 番号を指定したルールを優先し、なければ「すべての起動」のルール
+                    var r = list.FirstOrDefault(x => x.Instance == nth) ?? list.FirstOrDefault(x => x.Instance == 0);
+                    if (r == null)
+                    {
+                        // 当てはまるルールがない起動（例：「1 個目」だけのルールで 2 個目）は、ほかのアプリと同じに扱う。前に付けた指定は外す
+                        if (cpuSetPids.Remove(pid)) { try { CpuSets.Clear(pid); } catch { } }
+                        if (affPids.Remove(pid)) { try { p.ProcessorAffinity = new IntPtr(Cpu.Sys); } catch { } }
+                        applied.Remove(pid); ruleErr.Remove(pid);
+                        continue;
+                    }
+                    ruleApps.Add(pid);
                     running.TryGetValue(r, out int c); running[r] = c + 1;
                     if (Paused) continue;
-                    if (r.Reserve) reserved |= r.Mask & Cpu.Sys;
-                    moved.Remove(pid);
-                    if (r.Reserve && !r.SetAffinity)
+                    if (r.Reserve) reserved |= r.ReserveMask & Cpu.Sys;
+                    // 予約で外していたプロセスがルールのアプリになったら（起動の順番が変わったときなど）、元に戻してから扱う
+                    if (moved.TryGetValue(pid, out var mv)) { try { p.ProcessorAffinity = new IntPtr(mv.Restore); } catch { } moved.Remove(pid); }
+                    if (r.Reserve && !r.SetAffinity && (r.ReserveMask & Cpu.Sys) != 0)
                     {
                         // アフィニティを外から付けないルールは、アプリ自身の設定と予約がずれていないか知らせる
                         try
                         {
                             long a = p.ProcessorAffinity.ToInt64();
                             // 予約の外のスレッドを使っているときだけ知らせる（同じコアのもう片方まで予約して空けておくのは正しい使い方）
-                            if ((a & ~(r.Mask & Cpu.Sys)) != 0) warn.Add(L.F("{0}: 実際に使っているスレッド {1} が予約 {2} と違います", name, Cpu.Describe(a), Cpu.Describe(r.Mask & Cpu.Sys)));
+                            if ((a & ~(r.ReserveMask & Cpu.Sys)) != 0 && !Inherited(a)) warn.Add(L.F("{0}: 実際に使っているスレッド {1} が予約 {2} と違います", r.Title, Cpu.Describe(a), Cpu.Describe(r.ReserveMask & Cpu.Sys)));
                         }
                         catch { }
                     }
@@ -267,6 +344,19 @@ namespace CoreFence
                     if (applied.TryGetValue(pid, out var prev) && prev == key) continue;
                     string err = null;
                     string info = null;
+                    // 予約中に、予約で外されたプロセスから起動されて制限を受け継いでいたら、全スレッドに戻す
+                    // （アンチチートで戻せないときは、起動し直してもらうしかない）
+                    string inheritErr = null;
+                    try
+                    {
+                        long a0 = p.ProcessorAffinity.ToInt64();
+                        if (Inherited(a0))
+                        {
+                            try { p.ProcessorAffinity = new IntPtr(Cpu.Sys); info = L.T("予約中に起動されて受け継いだスレッドの制限を外しました"); }
+                            catch { inheritErr = L.F("予約中に、予約で移動したアプリから起動されたため、ほかのアプリ用の制限（{0}）を受け継いでいます。予約が「なし」の間に起動し直すか、起動元のアプリを「予約で移動させないプロセス」に入れてください", Cpu.Describe(a0)); }
+                        }
+                    }
+                    catch { }
                     // CPU Sets を付けたあと、アフィニティが別に指定されていないか確かめる（食い違うとアフィニティが優先され、CPU Sets が効かない）
                     void ApplyCpuSets(long m)
                     {
@@ -274,7 +364,7 @@ namespace CoreFence
                         cpuSetPids.Add(pid);
                         info = L.T("CPU Sets で設定しました");
                         long a = p.ProcessorAffinity.ToInt64();
-                        if ((m & ~a) != 0) err = L.F("起動オプションなどでスレッドが {0} に決められているため、CPU Sets が効きません（起動オプションの --affinity を消してください）", Cpu.Describe(a));
+                        if ((m & ~a) != 0) err = inheritErr ?? L.F("起動オプションなどでスレッドが {0} に決められているため、CPU Sets が効きません（起動オプションの --affinity を消してください）", Cpu.Describe(a));
                     }
                     if (r.SetAffinity && (r.Mask & Cpu.Sys) != 0)
                     {
@@ -304,6 +394,7 @@ namespace CoreFence
                         // スレッドの指定をやめたら、付けていた CPU Sets とアフィニティも外す
                         if (cpuSetPids.Remove(pid)) { try { CpuSets.Clear(pid); } catch { } }
                         if (affPids.Remove(pid)) { try { p.ProcessorAffinity = new IntPtr(Cpu.Sys); } catch { } }
+                        if (inheritErr != null) err = inheritErr;
                     }
                     if (r.Priority > 0)
                     {
@@ -311,8 +402,8 @@ namespace CoreFence
                         catch (Exception ex) { err = (err == null ? "" : err + " ") + L.F("優先度を変更できません（{0}）", ex.Message); }
                     }
                     applied[pid] = key;
-                    if (err != null) ruleErr[pid] = "！" + name + ": " + err;
-                    else if (info != null) ruleErr[pid] = "・" + name + ": " + info;
+                    if (err != null) ruleErr[pid] = "！" + r.Title + ": " + err;
+                    else if (info != null) ruleErr[pid] = "・" + r.Title + ": " + info;
                     else ruleErr.Remove(pid);
                 }
 
@@ -329,7 +420,7 @@ namespace CoreFence
                         if (pid <= 4 || pid == selfPid) continue;
                         if (OnlyPids != null && !OnlyPids.Contains(pid)) continue;
                         string name = NameOf(p);
-                        if (name.Length == 0 || rules.ContainsKey(name)) continue;
+                        if (name.Length == 0 || ruleApps.Contains(pid)) continue;
                         if (S.Exclude.Contains(name))
                         {
                             // 除外したプロセスでも、予約中に移動済みの親から起動されると制限を受け継ぐので、全スレッドに戻す（1 回だけ）
@@ -377,6 +468,7 @@ namespace CoreFence
                 foreach (var k in ruleErr.Keys.Where(x => !alive.Contains(x)).ToList()) ruleErr.Remove(k);
                 foreach (var k in failed.Keys.Where(x => !alive.Contains(x)).ToList()) failed.Remove(k);
                 widened.RemoveWhere(x => !alive.Contains(x));
+                foreach (var k in firstSeen.Keys.Where(x => !alive.Contains(x)).ToList()) firstSeen.Remove(k);
                 cpuSetPids.RemoveWhere(x => !alive.Contains(x));
                 affPids.RemoveWhere(x => !alive.Contains(x));
 
@@ -387,7 +479,8 @@ namespace CoreFence
                 foreach (var r in S.Rules.Where(x => x.Enabled && x.Name.Length > 0))
                 {
                     running.TryGetValue(r, out int c);
-                    sb.AppendLine("・" + r.Name + ": " + (c > 0 ? L.T("起動中") + (c > 1 ? " (" + c + ")" : "") : L.T("停止中")));
+                    sb.AppendLine("・" + r.Title + ": " + (c > 0 ? L.T("起動中") + (c > 1 ? " (" + c + ")" : "") : L.T("停止中")));
+                    if (r.Reserve && (r.ReserveMask & Cpu.Sys) == 0) sb.AppendLine("！" + L.F("{0}: 予約するスレッドが選ばれていません", r.Title));
                 }
                 sb.AppendLine(L.F("予約中のスレッド：{0}", Cpu.Describe(Reserved)));
                 if (Reserved != 0) sb.AppendLine(L.F("予約のため移動したプロセス：{0}　移動できなかったプロセス：{1}（主に OS の保護プロセス）", moved.Count, failed.Count));
