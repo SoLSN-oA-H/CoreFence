@@ -141,11 +141,12 @@ namespace CoreFence
             Rule cur = null;
             int ver = 1;
             bool sawExclude = false;
+            var hasResMask = new HashSet<Rule>();   // ReserveMask を読めたルール（64 スレッドの CPU では -1 も正しい値なので、印に使えない）
             foreach (var raw in lines)
             {
                 var line = raw.Trim();
                 if (line.Length == 0 || line.StartsWith("#")) continue;
-                if (line.Equals("[Rule]", StringComparison.OrdinalIgnoreCase)) { cur = new Rule { ReserveMask = -1 }; s.Rules.Add(cur); continue; }
+                if (line.Equals("[Rule]", StringComparison.OrdinalIgnoreCase)) { cur = new Rule(); s.Rules.Add(cur); continue; }
                 if (line.StartsWith("[")) { cur = null; continue; }
                 int eq = line.IndexOf('=');
                 if (eq < 0) continue;
@@ -169,7 +170,7 @@ namespace CoreFence
                         else if (k == "method") cur.Method = v == "1" ? 1 : 0;
                         else if (k == "mask") cur.Mask = Convert.ToInt64(v, 16) & Cpu.Sys;
                         else if (k == "reserve") cur.Reserve = bool.Parse(v);
-                        else if (k == "reservemask") cur.ReserveMask = Convert.ToInt64(v, 16) & Cpu.Sys;
+                        else if (k == "reservemask") { cur.ReserveMask = Convert.ToInt64(v, 16) & Cpu.Sys; hasResMask.Add(cur); }
                         else if (k == "instance") cur.Instance = Math.Max(0, Math.Min(Rule.MaxInstance, int.Parse(v)));
                         else if (k == "priority") cur.Priority = Math.Max(0, Math.Min(Prio.Labels.Length - 1, int.Parse(v)));
                     }
@@ -177,7 +178,7 @@ namespace CoreFence
                 catch { }
             }
             // 1.0.0 の設定ファイルには ReserveMask が無い（動かすスレッドと同じスレッドを予約していた）
-            foreach (var r in s.Rules) if (r.ReserveMask < 0) r.ReserveMask = r.Mask;
+            foreach (var r in s.Rules) if (!hasResMask.Contains(r)) r.ReserveMask = r.Mask;
             // 古い設定（Version 2 より前）には、ゲームの起動元（エクスプローラー・Steam）を 1 回だけ足す
             // （予約で外すと、そこから起動したゲームが制限を受け継ぐため）
             if (ver < 2 && sawExclude)
@@ -310,18 +311,19 @@ namespace CoreFence
                     alive.Add(pid);
                     if (OnlyPids != null && !OnlyPids.Contains(pid)) continue;
                     string name = NameOf(p);
-                    if (!rules.TryGetValue(name, out var list)) continue;
-                    order.TryGetValue(pid, out int nth);
-                    // 番号を指定したルールを優先し、なければ「すべての起動」のルール
-                    var r = list.FirstOrDefault(x => x.Instance == nth) ?? list.FirstOrDefault(x => x.Instance == 0);
-                    if (r == null)
+                    // 当てはまるルールがない起動（ルールを無効にした・消した・名前を変えた、「1 個目」だけのルールで 2 個目など）は、
+                    // ほかのアプリと同じに扱う。前に付けた指定は外す（外さないと、ルールが無いのに制限が残り、予約が終わってもその制限に「戻される」）
+                    void Release()
                     {
-                        // 当てはまるルールがない起動（例：「1 個目」だけのルールで 2 個目）は、ほかのアプリと同じに扱う。前に付けた指定は外す
                         if (cpuSetPids.Remove(pid)) { try { CpuSets.Clear(pid); } catch { } }
                         if (affPids.Remove(pid)) { try { p.ProcessorAffinity = new IntPtr(Cpu.Sys); } catch { } }
                         applied.Remove(pid); ruleErr.Remove(pid);
-                        continue;
                     }
+                    if (!rules.TryGetValue(name, out var list)) { if (applied.ContainsKey(pid)) Release(); continue; }
+                    order.TryGetValue(pid, out int nth);
+                    // 番号を指定したルールを優先し、なければ「すべての起動」のルール
+                    var r = list.FirstOrDefault(x => x.Instance == nth) ?? list.FirstOrDefault(x => x.Instance == 0);
+                    if (r == null) { Release(); continue; }
                     ruleApps.Add(pid);
                     running.TryGetValue(r, out int c); running[r] = c + 1;
                     if (Paused) continue;
@@ -363,7 +365,9 @@ namespace CoreFence
                         CpuSets.Set(pid, m);
                         cpuSetPids.Add(pid);
                         info = L.T("CPU Sets で設定しました");
-                        long a = p.ProcessorAffinity.ToInt64();
+                        // アンチチートはアフィニティの読み取りも拒否することがある。読めなくても CPU Sets は付いているので、失敗にはしない
+                        long a;
+                        try { a = p.ProcessorAffinity.ToInt64(); } catch { return; }
                         if ((m & ~a) != 0) err = inheritErr ?? L.F("起動オプションなどでスレッドが {0} に決められているため、CPU Sets が効きません（起動オプションの --affinity を消してください）", Cpu.Describe(a));
                     }
                     if (r.SetAffinity && (r.Mask & Cpu.Sys) != 0)
@@ -423,6 +427,14 @@ namespace CoreFence
                         if (name.Length == 0 || ruleApps.Contains(pid)) continue;
                         if (S.Exclude.Contains(name))
                         {
+                            // 予約中に「移動させないプロセス」に足されたら、外していたスレッドをすぐ戻す（予約が終わるまで待たない）
+                            if (moved.TryGetValue(pid, out var em))
+                            {
+                                if (em.Name == name) { try { p.ProcessorAffinity = new IntPtr(em.Restore); } catch { } }
+                                moved.Remove(pid);
+                                widened.Add(pid);
+                                continue;
+                            }
                             // 除外したプロセスでも、予約中に移動済みの親から起動されると制限を受け継ぐので、全スレッドに戻す（1 回だけ）
                             if (!widened.Add(pid)) continue;
                             try
@@ -449,7 +461,9 @@ namespace CoreFence
                                 // 予約中に起動したプロセスは、親から制限済みのアフィニティを受け継いでいるので、戻すときは全スレッドにする
                                 bool startedDuring = false;
                                 try { startedDuring = p.StartTime >= reserveStart; } catch { }
-                                m = new Moved { Name = name, Orig = cur, Restore = startedDuring ? Cpu.Sys : cur };
+                                // 受け継いだ制限を「元のアフィニティ」にすると、予約するスレッドが減っても（予約のルールが 1 つ終わったなど）、空いたスレッドに戻れない
+                                bool inherited = startedDuring && Inherited(cur);
+                                m = new Moved { Name = name, Orig = inherited ? Cpu.Sys : cur, Restore = startedDuring ? Cpu.Sys : cur };
                             }
                             long target = m.Orig & ~reserved;
                             if (target == 0) target = Cpu.Sys & ~reserved;

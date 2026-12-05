@@ -79,7 +79,8 @@ namespace CoreFence
                 // 自動起動の登録先がずれていたら直す（Program Files のコピーで動いているときだけ）
                 if (shot == null && Engine.IsAdminReal) { try { AutoStart.Refresh(); } catch { } }
                 // 前回、予約したまま強制終了されていたら、外したままのプロセスを元に戻す
-                if (shot == null) { eng.StatePath = ini + ".reserve"; try { eng.RecoverAfterCrash(); } catch { } }
+                // 管理者権限がない（UAC で「いいえ」）ときは、ほとんどのプロセスを戻せないのに記録だけ消えてしまうので、管理者として起動したときまで残す
+                if (shot == null) { eng.StatePath = ini + ".reserve"; if (Engine.IsAdminReal) { try { eng.RecoverAfterCrash(); } catch { } } }
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -291,8 +292,37 @@ namespace CoreFence
                 eng4.Tick();
                 log.AppendLine("after 1st exits: old2nd=" + Aff(i2) + " old3rd=" + Aff(i3) + " (expect F, F0)");
                 log.AppendLine("status: " + eng4.StatusText.Replace("\r\n", " | "));
+                // ルールを無効にしたら、付けていたアフィニティを外す（外さないと、ルールが無いのに制限が残る）
+                foreach (var r in s4.Rules) r.Enabled = false;
+                eng4.Tick();
+                log.AppendLine("rules disabled: old2nd=" + Aff(i2) + " old3rd=" + Aff(i3) + " (expect " + Cpu.Sys.ToString("X") + ", " + Cpu.Sys.ToString("X") + ")");
+                log.AppendLine("status: " + eng4.StatusText.Replace("\r\n", " | "));
                 try { i2.Kill(); } catch { }
                 try { i3.Kill(); } catch { }
+
+                // 予約中に「移動させないプロセス」に足したら、外していたスレッドをすぐ戻す
+                var r5 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.8");
+                var o5 = Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c ping -n 61 127.0.0.9 >nul");
+                Thread.Sleep(300);
+                var s5 = new Settings();
+                s5.Rules.Add(new Rule { Name = "PING", SetAffinity = false, Reserve = true, ReserveMask = Cpu.NthThread(1) & Cpu.Sys });
+                s5.ParseExclude();
+                var eng5 = new Engine { S = s5, OnlyPids = new HashSet<int> { r5.Id, o5.Id } };
+                string o5Before = Aff(o5);
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: moved=" + Aff(o5) + " (expect " + (Cpu.Sys & ~Cpu.NthThread(1)).ToString("X") + ")");
+                s5.ExcludeText += ", cmd"; s5.ParseExclude();
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: after adding cmd=" + Aff(o5) + " (expect " + o5Before + ")");
+                // 予約が終わったときに、戻したものをもう一度変えないか
+                r5.Kill(); r5.WaitForExit();
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: after reserve ends=" + Aff(o5) + " (expect " + o5Before + ") reserved=" + eng5.Reserved.ToString("X"));
+                try { o5.Kill(); } catch { }
+
+                // 64 スレッドの CPU では ReserveMask=FFFFFFFFFFFFFFFF も正しい値（読み込み後に Mask で上書きされないか）
+                File.WriteAllText(ini, "[Rule]\r\nName=X\r\nMask=3\r\nReserve=True\r\nReserveMask=" + Cpu.Sys.ToString("X") + "\r\n");
+                log.AppendLine("full reserveMask: " + Settings.Load(ini).Rules[0].ReserveMask.ToString("X") + " (expect " + Cpu.Sys.ToString("X") + ")");
                 File.Delete(ini);
 
                 // 自動起動の登録状態を読めるか（登録はしない）

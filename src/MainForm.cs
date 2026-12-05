@@ -274,7 +274,7 @@ namespace CoreFence
             y = top + 446;
             Controls.Add(new Label { Text = L.T("予約で移動させないプロセス（カンマ区切り。音声・VR 配信・アンチチート・OS の重要プロセスなど）"), Location = new Point(10, y), AutoSize = true });
             tbExclude = new TextBox { Location = new Point(10, y + 20), Size = new Size(840, 48), Multiline = true, ScrollBars = ScrollBars.Vertical, Text = eng.S.ExcludeText };
-            tbExclude.Leave += (s, e) => { eng.S.ExcludeText = tbExclude.Text; eng.S.ParseExclude(); Save(); };
+            tbExclude.Leave += (s, e) => CommitExclude();
             Controls.Add(tbExclude);
 
             y += 76;
@@ -355,8 +355,16 @@ namespace CoreFence
             Activate();
         }
 
+        // 除外の欄は、欄から離れたときに保存する。入力中に窓を閉じて（トレイに隠して）そのまま終了すると保存されないので、閉じるときと終了するときにも保存する
+        void CommitExclude()
+        {
+            if (tbExclude == null || tbExclude.IsDisposed || tbExclude.Text == eng.S.ExcludeText) return;
+            eng.S.ExcludeText = tbExclude.Text; eng.S.ParseExclude(); Save();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            CommitExclude();
             // 閉じるボタンではトレイに隠れるだけ
             if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
             base.OnFormClosing(e);
@@ -372,6 +380,7 @@ namespace CoreFence
         public void Quit()
         {
             quitting = true;
+            CommitExclude();
             timer.Stop();
             loadTimer?.Stop();
             try { eng.RestoreAll(); } catch { }
