@@ -16,7 +16,7 @@ A Windows tray app that keeps every other app off the CPU threads you choose —
 ## Getting started (3 steps)
 
 1. **Make a rule**: run `CoreFence.exe`, press "Add" on the left and enter the process name (without `.exe`; pick a running app with ▼)
-2. **Pick threads**: check the threads it should get, and turn on **"While this app runs, reserve the threads above"**
+2. **Pick threads**: set "The table below sets" to **"Reserved threads"**, check the threads to keep free for the game, and turn on **"While this app runs, reserve its "reserved threads""** (to also choose the threads the game itself runs on, pick them separately under "Run threads")
 3. **Keep it running**: turn on **"Start at Windows sign-in"** (from then on it starts in the tray without a UAC prompt)
 
 Then just launch your game as usual. If the status box shows **"Reserved threads"**, it's working.
@@ -32,6 +32,7 @@ Get `CoreFence.exe` from [Releases](https://github.com/SoLSN-oA-H/CoreFence/rele
 - **Reserves threads only while the game runs**: when a rule's app starts, other apps are moved off its threads, and put back when it exits. Unlike settings that stay on all the time, 7-Zip extraction or Unity builds still get every thread the rest of the time
 - **No loopholes**: apps started during a reservation, and apps that set their own affinity back to all threads (like benchmarks), are moved off again within 2 seconds
 - **Choose affinity or CPU Sets**: per rule, pick strict affinity (always enforced by Windows) or CPU Sets (soft, gentler on games). If anti-cheat refuses affinity, it switches to CPU Sets automatically
+- **Run threads and reserved threads are set separately**: for example, run the game on the second thread of each core (`AAA`) but reserve both threads of those cores (`FFF`), so no other app shares the game's cores
 - **See cores and threads**: physical cores and their SMT pairs are read from Windows, so you just tick "core 0, thread 1 / thread 2". You can also type or copy a hex mask
 - **Live usage per thread**: grouped by core, with reserved threads in orange — you can see at a glance whether it's working
 - **Priority too**: set heavy work like 7-Zip or Unity to "Below normal" and the game gets the CPU first when both run
@@ -50,7 +51,7 @@ Get `CoreFence.exe` from [Releases](https://github.com/SoLSN-oA-H/CoreFence/rele
 
 ## Good to know
 
-- Reservations work by changing other apps' thread assignment (affinity). Audio, VR streaming, anti-cheat and critical OS processes are in "processes never moved" from the start (editable in the app)
+- Reservations work by changing other apps' thread assignment (affinity). Audio, VR streaming, anti-cheat, critical OS processes, and game launchers (Explorer, Steam) are in "processes never moved" from the start (editable in the app)
 - A newly started app runs on all threads until the next check (every 2 seconds)
 
 ## More details

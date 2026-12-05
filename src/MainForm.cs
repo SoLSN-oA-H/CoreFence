@@ -17,10 +17,13 @@ namespace CoreFence
         CheckedListBox lstRules;
         ComboBox cmbName, cmbPrio, cboLang, cboTheme;
         CheckBox chkSetAff, chkReserve, chkAuto;
-        ComboBox cmbMethod;
+        RadioButton rbAff, rbRes;
+        bool editRes;   // スレッドの表で「予約するスレッド」を選んでいるとき true
+        ComboBox cmbMethod, cmbInst;
         Label lblMethodHint;
         TextBox tbMask, tbExclude, tbStatus;
         Label lblCount, lblEmpty;
+        Button btnSame;
         GroupBox grp;
         readonly List<CheckBox> threadBoxes = new List<CheckBox>();
         NotifyIcon tray;
@@ -71,7 +74,7 @@ namespace CoreFence
             threadBoxes.Clear();
             Font = new Font(L.FontName, 9f);
             Text = "CoreFence " + Application.ProductVersion + (Engine.IsAdmin ? "" : "  " + L.T("（管理者権限なし）"));
-            ClientSize = new Size(860, 880);
+            ClientSize = new Size(860, 908);
             BuildUi();
             Th.Apply(this);
             // 画面が小さい（拡大率が大きい）ときは、画面に収まる高さにしてスクロールできるようにする
@@ -119,7 +122,7 @@ namespace CoreFence
             // ---- 左：ルールの一覧
             int top = 44;
             Controls.Add(new Label { Text = L.T("ルール（チェック＝有効）"), Location = new Point(10, top), AutoSize = true });
-            lstRules = new CheckedListBox { Location = new Point(10, top + 22), Size = new Size(200, 330), CheckOnClick = false, IntegralHeight = false };
+            lstRules = new CheckedListBox { Location = new Point(10, top + 22), Size = new Size(200, 358), CheckOnClick = false, IntegralHeight = false };
             lstRules.SelectedIndexChanged += (s, e) => { if (!loading) ShowRule(lstRules.SelectedItem as Rule); };
             lstRules.ItemCheck += (s, e) =>
             {
@@ -127,23 +130,33 @@ namespace CoreFence
                 ((Rule)lstRules.Items[e.Index]).Enabled = e.NewValue == CheckState.Checked;
                 Save();
             };
-            var btnAdd = new Button { Text = L.T("追加"), Location = new Point(10, top + 358), Size = new Size(97, 28) };
+            var btnAdd = new Button { Text = L.T("追加"), Location = new Point(10, top + 386), Size = new Size(64, 28) };
+            // 選んだルールを複製（複数起動で「1 個目」「2 個目」のルールを作るときに便利）
+            var btnCopy = new Button { Text = L.T("複製"), Location = new Point(78, top + 386), Size = new Size(64, 28) };
+            btnCopy.Click += (s, e) =>
+            {
+                if (cur == null) return;
+                var c = new Rule { Name = cur.Name, Enabled = cur.Enabled, SetAffinity = cur.SetAffinity, Method = cur.Method, Mask = cur.Mask, Reserve = cur.Reserve, ReserveMask = cur.ReserveMask, Priority = cur.Priority, Instance = Math.Min(Rule.MaxInstance, Math.Max(2, cur.Instance + 1)) };
+                int i = eng.S.Rules.IndexOf(cur) + 1;
+                eng.S.Rules.Insert(i, c);
+                Save(); ReloadList(i);
+            };
             btnAdd.Click += (s, e) =>
             {
                 eng.S.Rules.Add(new Rule { Name = "", Mask = Cpu.Sys, SetAffinity = true });
                 Save(); ReloadList(eng.S.Rules.Count - 1); cmbName.Focus();
             };
-            var btnDel = new Button { Text = L.T("削除"), Location = new Point(113, top + 358), Size = new Size(97, 28) };
+            var btnDel = new Button { Text = L.T("削除"), Location = new Point(146, top + 386), Size = new Size(64, 28) };
             btnDel.Click += (s, e) =>
             {
                 if (cur == null) return;
                 int i = eng.S.Rules.IndexOf(cur);
                 eng.S.Rules.Remove(cur); Save(); ReloadList(Math.Min(i, eng.S.Rules.Count - 1));
             };
-            Controls.AddRange(new Control[] { lstRules, btnAdd, btnDel });
+            Controls.AddRange(new Control[] { lstRules, btnAdd, btnCopy, btnDel });
 
             // ---- 右：選んだルールの設定
-            grp = new GroupBox { Text = L.T("ルールの設定"), Location = new Point(220, top - 4), Size = new Size(630, 414) };
+            grp = new GroupBox { Text = L.T("ルールの設定"), Location = new Point(220, top - 4), Size = new Size(630, 442) };
             Controls.Add(grp);
             // ルールが無い・選んでいないときは、枠ごと隠して案内を出す（無効にした部品の文字は、ダークでも黒っぽく描かれて読めないため）
             lblEmpty = new Label { Text = L.T("左の「追加」でルールを作ってください"), Location = new Point(236, top + 20), AutoSize = true, ForeColor = Th.Dim, Visible = false };
@@ -152,13 +165,20 @@ namespace CoreFence
             var lblName = new Label { Text = L.T("プロセス名（.exe なし。▼で実行中から選べる）"), Location = new Point(12, y + 4), AutoSize = true };
             grp.Controls.Add(lblName);
             int nameX = Math.Max(300, 12 + TextRenderer.MeasureText(lblName.Text, Font).Width + 10);
-            cmbName = new ComboBox { Location = new Point(nameX, y), Size = new Size(615 - nameX, 24), DropDownStyle = ComboBoxStyle.DropDown };
+            // 複数起動のとき、どの起動に当てるか（すべて／古い順で n 個目）
+            cmbInst = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            for (int n = 0; n <= Rule.MaxInstance; n++) cmbInst.Items.Add(Rule.InstanceLabel(n));
+            int instW = cmbInst.Items.Cast<object>().Max(o => TextRenderer.MeasureText(o.ToString(), Font).Width) + SystemInformation.VerticalScrollBarWidth + 12;
+            cmbInst.SetBounds(615 - instW, y, instW, 24);
+            cmbInst.SelectedIndexChanged += (s, e) => { if (loading || cur == null) return; cur.Instance = cmbInst.SelectedIndex; Save(); RefreshItem(); DoTick(); };
+            grp.Controls.Add(cmbInst);
+            cmbName = new ComboBox { Location = new Point(nameX, y), Size = new Size(615 - instW - 6 - nameX, 24), DropDownStyle = ComboBoxStyle.DropDown };
             cmbName.DropDown += (s, e) => FillProcessNames();
             cmbName.TextChanged += (s, e) => { if (loading || cur == null) return; cur.Name = Settings.StripExe(cmbName.Text); Save(); RefreshItem(); };
             grp.Controls.Add(cmbName);
 
             y += 32;
-            chkSetAff = new CheckBox { Text = L.T("このアプリを下のスレッドで動かす"), Location = new Point(12, y), AutoSize = true };
+            chkSetAff = new CheckBox { Text = L.T("このアプリを「動かすスレッド」で動かす"), Location = new Point(12, y), AutoSize = true };
             chkSetAff.CheckedChanged += (s, e) => { if (loading || cur == null) return; cur.SetAffinity = chkSetAff.Checked; Save(); };
             grp.Controls.Add(chkSetAff);
             // 指定の方法：アフィニティ（強い）か CPU Sets（弱い）
@@ -171,8 +191,20 @@ namespace CoreFence
             lblMethodHint = new Label { Location = new Point(30, y), Size = new Size(590, 18), ForeColor = Th.Dim };
             grp.Controls.Add(lblMethodHint);
 
-            // スレッドの選択（物理コアごとに 1 行）
+            // 表で選ぶもの：動かすスレッド（アフィニティ・CPU Sets）か、予約するスレッドか。別々に選べる
             y += 24;
+            var lblEdit = new Label { Text = L.T("下の表で選ぶもの："), Location = new Point(12, y + 3), AutoSize = true };
+            grp.Controls.Add(lblEdit);
+            int ex = 12 + TextRenderer.MeasureText(lblEdit.Text, Font).Width + 6;
+            rbAff = new RadioButton { Location = new Point(ex, y), AutoSize = true, Checked = !editRes };
+            rbRes = new RadioButton { Location = new Point(ex + 230, y), AutoSize = true, Checked = editRes };
+            rbAff.CheckedChanged += (s, e) => { if (rbAff.Checked) SetEditMode(false); };
+            rbRes.CheckedChanged += (s, e) => { if (rbRes.Checked) SetEditMode(true); };
+            grp.Controls.Add(rbAff);
+            grp.Controls.Add(rbRes);
+
+            // スレッドの選択（物理コアごとに 1 行）
+            y += 28;
             int colW = Math.Max(90, threadLabelWidth() + 30);
             int pnlW = 62 + colW * Cpu.Cores.Max(c => Cpu.Bits(c).Count) + 20;
             var pnl = new Panel { Location = new Point(12, y), Size = new Size(pnlW, 210), AutoScroll = true, BorderStyle = BorderStyle.FixedSingle };
@@ -189,7 +221,7 @@ namespace CoreFence
                 for (int t = 0; t < bits.Count; t++)
                 {
                     var cb = new CheckBox { Text = L.F("論理{0}", bits[t]), Tag = bits[t], Location = new Point(62 + t * colW, ry), AutoSize = true };
-                    cb.CheckedChanged += (s, e) => { if (loading || cur == null) return; cur.Mask = MaskFromBoxes(); UpdateMaskText(); Save(); RefreshItem(); };
+                    cb.CheckedChanged += (s, e) => { if (loading || cur == null) return; CurMask = MaskFromBoxes(); UpdateMaskText(); Save(); RefreshItem(); };
                     threadBoxes.Add(cb);
                     pnl.Controls.Add(cb);
                 }
@@ -207,16 +239,26 @@ namespace CoreFence
             tbMask.Leave += (s, e) => ApplyMaskText();
             tbMask.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { ApplyMaskText(); e.SuppressKeyPress = true; } };
             grp.Controls.Add(tbMask);
-            lblCount = new Label { Location = new Point(bx, by + 106), Size = new Size(bw * 2 + 6, 72) };
+            lblCount = new Label { Location = new Point(bx, by + 106), Size = new Size(bw * 2 + 6, 36) };
             grp.Controls.Add(lblCount);
+            // もう一方（動かす／予約する）と同じスレッドにする
+            btnSame = MakeBtn("", bx, by + 146, bw * 2 + 6, (s, e) => { if (cur != null) SetMask(editRes ? cur.Mask : cur.ReserveMask); });
+            grp.Controls.Add(btnSame);
             grp.Controls.Add(MakeBtn(L.T("マスクをコピー"), bx, by + 182, bw * 2 + 6, (s, e) =>
             {
-                if (cur != null && cur.Mask != 0) try { Clipboard.SetText(cur.Mask.ToString("X")); } catch { }
+                if (cur != null && CurMask != 0) try { Clipboard.SetText(CurMask.ToString("X")); } catch { }
             }));
 
             y += 218;
-            chkReserve = new CheckBox { Text = L.T("このアプリの起動中は、上のスレッドを予約する（他のアプリに使わせない）"), Location = new Point(12, y), AutoSize = true };
-            chkReserve.CheckedChanged += (s, e) => { if (loading || cur == null) return; cur.Reserve = chkReserve.Checked; Save(); RefreshItem(); };
+            chkReserve = new CheckBox { Text = L.T("このアプリの起動中は「予約するスレッド」を予約する（他のアプリに使わせない）"), Location = new Point(12, y), AutoSize = true };
+            chkReserve.CheckedChanged += (s, e) =>
+            {
+                if (loading || cur == null) return;
+                cur.Reserve = chkReserve.Checked; Save(); RefreshItem();
+                // 予約するスレッドをまだ選んでいなければ、表をそちらに切り替えて選んでもらう
+                if (cur.Reserve && cur.ReserveMask == 0) rbRes.Checked = true;
+                DoTick();
+            };
             grp.Controls.Add(chkReserve);
             y += 28;
             var lblPrio = new Label { Text = L.T("優先度"), Location = new Point(12, y + 4), AutoSize = true };
@@ -229,10 +271,10 @@ namespace CoreFence
             grp.Controls.Add(new Label { Text = L.T("7-Zip・Unity など重い作業は「通常以下」「低」がおすすめ"), Location = new Point(px + 140, y - 2), Size = new Size(615 - px - 140, 44), ForeColor = Th.Dim, TextAlign = ContentAlignment.MiddleLeft });
 
             // ---- 下：除外・自動起動・状態
-            y = top + 418;
+            y = top + 446;
             Controls.Add(new Label { Text = L.T("予約で移動させないプロセス（カンマ区切り。音声・VR 配信・アンチチート・OS の重要プロセスなど）"), Location = new Point(10, y), AutoSize = true });
             tbExclude = new TextBox { Location = new Point(10, y + 20), Size = new Size(840, 48), Multiline = true, ScrollBars = ScrollBars.Vertical, Text = eng.S.ExcludeText };
-            tbExclude.Leave += (s, e) => { eng.S.ExcludeText = tbExclude.Text; eng.S.ParseExclude(); Save(); };
+            tbExclude.Leave += (s, e) => CommitExclude();
             Controls.Add(tbExclude);
 
             y += 76;
@@ -313,8 +355,16 @@ namespace CoreFence
             Activate();
         }
 
+        // 除外の欄は、欄から離れたときに保存する。入力中に窓を閉じて（トレイに隠して）そのまま終了すると保存されないので、閉じるときと終了するときにも保存する
+        void CommitExclude()
+        {
+            if (tbExclude == null || tbExclude.IsDisposed || tbExclude.Text == eng.S.ExcludeText) return;
+            eng.S.ExcludeText = tbExclude.Text; eng.S.ParseExclude(); Save();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            CommitExclude();
             // 閉じるボタンではトレイに隠れるだけ
             if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
             base.OnFormClosing(e);
@@ -330,6 +380,7 @@ namespace CoreFence
         public void Quit()
         {
             quitting = true;
+            CommitExclude();
             timer.Stop();
             loadTimer?.Stop();
             try { eng.RestoreAll(); } catch { }
@@ -425,12 +476,34 @@ namespace CoreFence
             grp.Visible = r != null;
             lblEmpty.Visible = r == null;
             cmbName.Text = r?.Name ?? "";
+            cmbInst.SelectedIndex = r?.Instance ?? 0;
             chkSetAff.Checked = r != null && r.SetAffinity;
             cmbMethod.SelectedIndex = r?.Method ?? 0;
             UpdateMethodHint();
             chkReserve.Checked = r != null && r.Reserve;
             cmbPrio.SelectedIndex = r?.Priority ?? 0;
-            foreach (var cb in threadBoxes) cb.Checked = r != null && (r.Mask & (1L << (int)cb.Tag)) != 0;
+            loading = false;
+            ShowBoxes();
+        }
+
+        // 表で選んでいる方のマスク（動かすスレッド／予約するスレッド）
+        long CurMask
+        {
+            get => cur == null ? 0 : editRes ? cur.ReserveMask : cur.Mask;
+            set { if (cur == null) return; if (editRes) cur.ReserveMask = value; else cur.Mask = value; }
+        }
+
+        void SetEditMode(bool res)
+        {
+            if (editRes == res) return;
+            editRes = res;
+            ShowBoxes();
+        }
+
+        void ShowBoxes()
+        {
+            loading = true;
+            foreach (var cb in threadBoxes) cb.Checked = (CurMask & (1L << (int)cb.Tag)) != 0;
             loading = false;
             UpdateMaskText();
         }
@@ -452,11 +525,8 @@ namespace CoreFence
         void SetMask(long m)
         {
             if (cur == null) return;
-            cur.Mask = m & Cpu.Sys;
-            loading = true;
-            foreach (var cb in threadBoxes) cb.Checked = (cur.Mask & (1L << (int)cb.Tag)) != 0;
-            loading = false;
-            UpdateMaskText(); Save(); RefreshItem();
+            CurMask = m & Cpu.Sys;
+            ShowBoxes(); Save(); RefreshItem();
         }
 
         void ApplyMaskText()
@@ -473,9 +543,14 @@ namespace CoreFence
 
         void UpdateMaskText()
         {
+            long a = cur?.Mask ?? 0, r = cur?.ReserveMask ?? 0;
+            rbAff.Text = L.F("動かすスレッド（{0}）", a.ToString("X"));
+            rbRes.Text = L.F("予約するスレッド（{0}）", r.ToString("X"));
+            rbRes.Left = rbAff.Left + rbAff.PreferredSize.Width + 16;
+            btnSame.Text = editRes ? L.T("動かすスレッドと同じにする") : L.T("予約するスレッドと同じにする");
             if (cur == null) { tbMask.Text = ""; lblCount.Text = ""; return; }
-            tbMask.Text = cur.Mask.ToString("X");
-            lblCount.Text = L.F("{0} スレッドを選択中", Cpu.Bits(cur.Mask).Count) + "\r\n" + L.T("マスクは、起動オプションでスレッドを指定するアプリにも使えます");
+            tbMask.Text = CurMask.ToString("X");
+            lblCount.Text = L.F("{0} スレッドを選択中", Cpu.Bits(CurMask).Count);
         }
 
         void FillProcessNames()

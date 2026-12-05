@@ -79,7 +79,8 @@ namespace CoreFence
                 // 自動起動の登録先がずれていたら直す（Program Files のコピーで動いているときだけ）
                 if (shot == null && Engine.IsAdminReal) { try { AutoStart.Refresh(); } catch { } }
                 // 前回、予約したまま強制終了されていたら、外したままのプロセスを元に戻す
-                if (shot == null) { eng.StatePath = ini + ".reserve"; try { eng.RecoverAfterCrash(); } catch { } }
+                // 管理者権限がない（UAC で「いいえ」）ときは、ほとんどのプロセスを戻せないのに記録だけ消えてしまうので、管理者として起動したときまで残す
+                if (shot == null) { eng.StatePath = ini + ".reserve"; if (Engine.IsAdminReal) { try { eng.RecoverAfterCrash(); } catch { } } }
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -161,7 +162,8 @@ namespace CoreFence
         static Settings DemoSettings()
         {
             var s = new Settings();
-            s.Rules.Add(new Rule { Name = "Game", SetAffinity = false, Mask = Cpu.NthThread(1) & ~(Cpu.Cores.Count >= 8 ? Cpu.Cores[6] | Cpu.Cores[7] : 0), Reserve = true });
+            long game = Cpu.NthThread(1) & ~(Cpu.Cores.Count >= 8 ? Cpu.Cores[6] | Cpu.Cores[7] : 0);
+            s.Rules.Add(new Rule { Name = "Game", SetAffinity = false, Mask = game, Reserve = true, ReserveMask = game });
             s.Rules.Add(new Rule { Name = "7zG", SetAffinity = false, Mask = Cpu.Sys, Priority = 4 });
             s.Rules.Add(new Rule { Name = "Unity", SetAffinity = false, Mask = Cpu.Sys, Priority = 4 });
             s.ParseExclude();
@@ -177,7 +179,8 @@ namespace CoreFence
             var other = Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c ping -n 61 127.0.0.2 >nul");
             Thread.Sleep(500);
             var s = new Settings();
-            s.Rules.Add(new Rule { Name = "PING", SetAffinity = true, Mask = Cpu.NthThread(1) & Cpu.Sys, Reserve = true, Priority = 4 });
+            // 動かすスレッド（FF）と予約するスレッド（各コア 2 個目）を別にする
+            s.Rules.Add(new Rule { Name = "PING", SetAffinity = true, Mask = 0xFF & Cpu.Sys, Reserve = true, ReserveMask = Cpu.NthThread(1) & Cpu.Sys, Priority = 4 });
             s.ParseExclude();
             var eng = new Engine { S = s, OnlyPids = new HashSet<int> { ruleApp.Id, other.Id } };
             string Aff(Process p) { p.Refresh(); return p.ProcessorAffinity.ToInt64().ToString("X"); }
@@ -243,6 +246,83 @@ namespace CoreFence
                     try { bad.Save(ini); log.AppendLine("save skipped: ok"); } catch (Exception ex) { log.AppendLine("save threw: " + ex.Message); }
                 }
                 log.AppendLine("ini after: " + File.ReadAllText(ini).Replace("\r\n", "\\n"));
+                // 1.0.0 の設定ファイル（ReserveMask なし）は、動かすスレッドと同じスレッドを予約する
+                File.WriteAllText(ini, "[Rule]\r\nName=X\r\nMask=AAA\r\nReserve=True\r\n");
+                var old = Settings.Load(ini);
+                log.AppendLine("old ini: mask=" + old.Rules[0].Mask.ToString("X") + " reserveMask=" + old.Rules[0].ReserveMask.ToString("X"));
+                old.Rules[0].ReserveMask = 0xFFF & Cpu.Sys; old.Save(ini);
+                var again = Settings.Load(ini);
+                log.AppendLine("roundtrip: mask=" + again.Rules[0].Mask.ToString("X") + " reserveMask=" + again.Rules[0].ReserveMask.ToString("X"));
+                // 古い設定の除外リストに、起動元（explorer・steam）が 1 回だけ足されるか
+                File.WriteAllText(ini, "[General]\r\nExclude=audiodg, Steam\r\n");
+                var mig = Settings.Load(ini);
+                log.AppendLine("migrated exclude: " + mig.ExcludeText);
+                mig.Save(ini);
+                log.AppendLine("after save+reload: " + Settings.Load(ini).ExcludeText);
+
+                // 予約中に起動されて制限を受け継いだルールのアプリは、全スレッドに戻すか
+                var app3 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.4");
+                Thread.Sleep(300);
+                app3.ProcessorAffinity = new IntPtr(Cpu.Sys & ~0x2AAL);
+                var s3 = new Settings();
+                s3.Rules.Add(new Rule { Name = "PING", SetAffinity = false, Reserve = true, ReserveMask = 0x2AA & Cpu.Sys });
+                s3.ParseExclude();
+                var eng3 = new Engine { S = s3, OnlyPids = new HashSet<int> { app3.Id } };
+                log.AppendLine("inherited before: " + Aff(app3));
+                eng3.Tick();
+                log.AppendLine("inherited after: " + Aff(app3) + " (expect " + Cpu.Sys.ToString("X") + ") status: " + eng3.StatusText.Replace("\r\n", " | "));
+                try { app3.Kill(); } catch { }
+
+                // 複数起動：古い順で 1 個目と 2 個目に、別々のスレッドを当てる（「すべて」のルールは番号付きのルールが無い起動に当たる）
+                var i1 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.5");
+                Thread.Sleep(300);
+                var i2 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.6");
+                Thread.Sleep(300);
+                var i3 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.7");
+                Thread.Sleep(300);
+                var s4 = new Settings();
+                s4.Rules.Add(new Rule { Name = "PING", SetAffinity = true, Mask = 0x0F & Cpu.Sys });                 // すべて（1 個目と 3 個目）
+                s4.Rules.Add(new Rule { Name = "PING", SetAffinity = true, Mask = 0xF0 & Cpu.Sys, Instance = 2 });   // 2 個目
+                s4.ParseExclude();
+                var eng4 = new Engine { S = s4, OnlyPids = new HashSet<int> { i1.Id, i2.Id, i3.Id } };
+                eng4.Tick();
+                log.AppendLine("instances: 1st=" + Aff(i1) + " 2nd=" + Aff(i2) + " 3rd=" + Aff(i3) + " (expect F, F0, F)");
+                // 1 個目が終わると、残りが繰り上がる（元の 2 個目が 1 個目に）
+                i1.Kill(); i1.WaitForExit();
+                eng4.Tick();
+                log.AppendLine("after 1st exits: old2nd=" + Aff(i2) + " old3rd=" + Aff(i3) + " (expect F, F0)");
+                log.AppendLine("status: " + eng4.StatusText.Replace("\r\n", " | "));
+                // ルールを無効にしたら、付けていたアフィニティを外す（外さないと、ルールが無いのに制限が残る）
+                foreach (var r in s4.Rules) r.Enabled = false;
+                eng4.Tick();
+                log.AppendLine("rules disabled: old2nd=" + Aff(i2) + " old3rd=" + Aff(i3) + " (expect " + Cpu.Sys.ToString("X") + ", " + Cpu.Sys.ToString("X") + ")");
+                log.AppendLine("status: " + eng4.StatusText.Replace("\r\n", " | "));
+                try { i2.Kill(); } catch { }
+                try { i3.Kill(); } catch { }
+
+                // 予約中に「移動させないプロセス」に足したら、外していたスレッドをすぐ戻す
+                var r5 = Start(Path.Combine(Environment.SystemDirectory, "PING.EXE"), "-n 60 127.0.0.8");
+                var o5 = Start(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c ping -n 61 127.0.0.9 >nul");
+                Thread.Sleep(300);
+                var s5 = new Settings();
+                s5.Rules.Add(new Rule { Name = "PING", SetAffinity = false, Reserve = true, ReserveMask = Cpu.NthThread(1) & Cpu.Sys });
+                s5.ParseExclude();
+                var eng5 = new Engine { S = s5, OnlyPids = new HashSet<int> { r5.Id, o5.Id } };
+                string o5Before = Aff(o5);
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: moved=" + Aff(o5) + " (expect " + (Cpu.Sys & ~Cpu.NthThread(1)).ToString("X") + ")");
+                s5.ExcludeText += ", cmd"; s5.ParseExclude();
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: after adding cmd=" + Aff(o5) + " (expect " + o5Before + ")");
+                // 予約が終わったときに、戻したものをもう一度変えないか
+                r5.Kill(); r5.WaitForExit();
+                eng5.Tick();
+                log.AppendLine("exclude while reserved: after reserve ends=" + Aff(o5) + " (expect " + o5Before + ") reserved=" + eng5.Reserved.ToString("X"));
+                try { o5.Kill(); } catch { }
+
+                // 64 スレッドの CPU では ReserveMask=FFFFFFFFFFFFFFFF も正しい値（読み込み後に Mask で上書きされないか）
+                File.WriteAllText(ini, "[Rule]\r\nName=X\r\nMask=3\r\nReserve=True\r\nReserveMask=" + Cpu.Sys.ToString("X") + "\r\n");
+                log.AppendLine("full reserveMask: " + Settings.Load(ini).Rules[0].ReserveMask.ToString("X") + " (expect " + Cpu.Sys.ToString("X") + ")");
                 File.Delete(ini);
 
                 // 自動起動の登録状態を読めるか（登録はしない）

@@ -10,11 +10,14 @@ A tray app that keeps other apps off chosen CPU threads only while a game (or an
 - **Left: rule list**: unchecked rules are not used. "Add" / "Delete" to manage them
 - **Right: rule settings**
   - **Process name**: the name without `.exe`. Pick a running app with ▼. Case-insensitive
-  - **Run this app on the threads below**: when on, changes the app's own thread assignment. Choose the method in the box next to it (see "Affinity vs CPU Sets")
+  - **All instances / Instance #n** (next to the name): which copy of the app the rule applies to when several are running, counted oldest first. A numbered rule wins; copies without one get the "All instances" rule. When #1 exits, the rest move up. "Copy" on the left makes a rule for the next number
+  - **Run this app on its "run threads"**: when on, sets the app's own thread assignment to its run threads. Choose the method in the box next to it (see "Affinity vs CPU Sets")
+  - **The table below sets**: switches the table between "Run threads" and "Reserved threads". The two are saved separately, and each one's current mask is shown next to it
   - **Thread table**: one row per physical core. Left column = thread 1 of each core, right column = thread 2 (one column on CPUs without SMT)
   - **All / None / 1st of each core / 2nd of each core**: quick selections
   - **Mask (hex)**: the selected threads as hex. You can type it (Enter applies). Also usable in a game's launch options
-  - **While this app runs, reserve the threads above**: when on, other apps are moved off those threads while the app runs
+  - **Same as run / reserved threads**: copies the other set into the one being edited
+  - **While this app runs, reserve its "reserved threads"**: when on, other apps are moved off the reserved threads while the app runs. If no reserved threads are selected, the status box warns with "！"
   - **Priority**: Don't change / High / Above normal / Normal / Below normal / Low ("Realtime" is not offered because it can stall the OS)
 - **Processes never moved by a reservation**: comma-separated. These may use all threads even during a reservation
 - **Start at Windows sign-in**: see "Auto-start and updates"
@@ -26,12 +29,14 @@ Closing the window hides it in the tray. To stop it, right-click the tray icon �
 ## How reservations work
 
 1. Every 2 seconds, running apps are checked
-2. If an app whose rule has "reserve" on is running, its threads are reserved (multiple rules are combined)
+2. If an app whose rule has "reserve" on is running, that rule's reserved threads are reserved (multiple rules are combined)
 3. Every process except rule apps and "processes never moved" gets the reserved threads removed from its affinity
    - The original affinity is remembered and restored when the reservation ends
    - Processes started during a reservation inherit the restriction from their parent, so they get all threads back when it ends
    - If a process sets its affinity back by itself after being moved, it is moved off again at the next check
    - If a "never moved" process starts from a restricted parent, it gets all threads back
+   - If a rule's app itself starts from a restricted parent (for example, a second copy started during a reservation), it also gets all threads back. If anti-cheat refuses, the status box warns with "！" (the app has to be restarted)
+   - To prevent this, Explorer and Steam, which usually launch games, are in "never moved" from the start. If you launch from another launcher, add it too
 4. When all rule apps have exited, moved processes are restored
 
 If the reserved threads would be every thread (leaving nowhere for other apps), other apps are not moved.
