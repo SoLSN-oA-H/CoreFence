@@ -51,7 +51,7 @@ If the reserved threads would be every thread (leaving nowhere for other apps), 
 
 - If "Affinity" is refused, it switches to CPU Sets automatically and the status box shows "Set with CPU Sets"
 - When both exist and conflict, Windows follows the affinity. If a game's launch option fixes its affinity, CPU Sets won't work, and the status box warns with "！"
-- When you switch methods, the previous assignment is removed before the new one is applied. Turning off "Run this app on…" removes it too
+- When you switch methods, the previous assignment is removed before the new one is applied. Turning off "Run this app on…", or disabling, deleting or renaming the rule, removes it too
 
 ## Auto-start and updates
 
